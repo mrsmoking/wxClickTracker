@@ -1,0 +1,47 @@
+{
+  "comment": "Link contract v1 test vectors. See docs/contract.md. The key is a TEST key.",
+  "vectors": [
+    {
+      "name": "basic email",
+      "key_id": "k1",
+      "key_base64": "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+      "account_id": 1042,
+      "contact_id": 99812331,
+      "message_id": 5510023,
+      "channel": "email",
+      "generated_at_unix": 1796637600,
+      "target": "https://some-business.com/my-awesome-product",
+      "expected_canonical": "v1\nk1\n1042\n99812331\n5510023\ne\n1796637600\naHR0cHM6Ly9zb21lLWJ1c2luZXNzLmNvbS9teS1hd2Vzb21lLXByb2R1Y3Q",
+      "expected_signature": "qLWzs5HxxGmcnqfq2G4KhA",
+      "expected_query": "v=1&k=k1&a=1042&c=99812331&m=5510023&ch=e&t=1796637600&u=aHR0cHM6Ly9zb21lLWJ1c2luZXNzLmNvbS9teS1hd2Vzb21lLXByb2R1Y3Q&s=qLWzs5HxxGmcnqfq2G4KhA"
+    },
+    {
+      "name": "sms with query and fragment",
+      "key_id": "k1",
+      "key_base64": "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+      "account_id": 1,
+      "contact_id": 2,
+      "message_id": 3,
+      "channel": "sms",
+      "generated_at_unix": 1796637600,
+      "target": "https://some-business.com/p?utm_source=sms&q=a%20b#x",
+      "expected_canonical": "v1\nk1\n1\n2\n3\ns\n1796637600\naHR0cHM6Ly9zb21lLWJ1c2luZXNzLmNvbS9wP3V0bV9zb3VyY2U9c21zJnE9YSUyMGIjeA",
+      "expected_signature": "UtQi7ixzJvMFUOhlP7llKg",
+      "expected_query": "v=1&k=k1&a=1&c=2&m=3&ch=s&t=1796637600&u=aHR0cHM6Ly9zb21lLWJ1c2luZXNzLmNvbS9wP3V0bV9zb3VyY2U9c21zJnE9YSUyMGIjeA&s=UtQi7ixzJvMFUOhlP7llKg"
+    },
+    {
+      "name": "non-ascii path, max ids",
+      "key_id": "k2",
+      "key_base64": "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+      "account_id": 18446744073709551615,
+      "contact_id": 18446744073709551615,
+      "message_id": 0,
+      "channel": "whatsapp",
+      "generated_at_unix": 0,
+      "target": "https://some-business.com/товар?x=ü",
+      "expected_canonical": "v1\nk2\n18446744073709551615\n18446744073709551615\n0\nw\n0\naHR0cHM6Ly9zb21lLWJ1c2luZXNzLmNvbS_RgtC-0LLQsNGAP3g9w7w",
+      "expected_signature": "sONGRmSEqk-Sh8Jjy9-bHw",
+      "expected_query": "v=1&k=k2&a=18446744073709551615&c=18446744073709551615&m=0&ch=w&t=0&u=aHR0cHM6Ly9zb21lLWJ1c2luZXNzLmNvbS_RgtC-0LLQsNGAP3g9w7w&s=sONGRmSEqk-Sh8Jjy9-bHw"
+    }
+  ]
+}

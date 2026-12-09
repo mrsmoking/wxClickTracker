@@ -1,0 +1,11 @@
+.git
+bin
+var
+docs
+*.md
+.env
+.env.*
+coverage.out
+docker-compose*.yml
+.go
+.gitlab-ci.yml

@@ -1,0 +1,104 @@
+# Local development / demo stack. Not a production topology (see docs/architecture.md §8).
+#
+#   docker compose up -d --build
+#   curl -i 'http://localhost:8080/click?...'
+#
+# Host ports can be overridden when they collide with something else:
+#   TRACKER_PORT=18080 docker compose up -d
+#
+name: wxclicktracker
+
+x-common-env: &common-env
+  LOG_LEVEL: ${LOG_LEVEL:-info}
+  AMQP_URL: amqp://tracker:tracker@rabbitmq:5672/
+
+services:
+  tracker:
+    build:
+      context: .
+      args: { SERVICE: tracker }
+    environment:
+      <<: *common-env
+      # DEV-ONLY key. In production it comes from the secret store, never from the repo.
+      TRACKER_HMAC_KEYS: ${TRACKER_HMAC_KEYS:-k1:E3Ek3P3y4E8Ifx+BECAjjtk/xdz+/XAxaNfpqEOlvC4=}
+      TRACKER_LEGACY_ENABLED: ${TRACKER_LEGACY_ENABLED:-false}
+      TRACKER_SPOOL_DIR: /var/lib/tracker/spool
+    ports:
+      - "${TRACKER_PORT:-8080}:8080"         # public: /click
+      - "${TRACKER_ADMIN_PORT:-9090}:9090"   # admin: /healthz /readyz /metrics
+    volumes:
+      - tracker-spool:/var/lib/tracker/spool
+    depends_on:
+      rabbitmq: { condition: service_healthy }
+    restart: unless-stopped
+
+  ingester:
+    build:
+      context: .
+      args: { SERVICE: ingester }
+    environment:
+      <<: *common-env
+      INGESTER_CLICKHOUSE_DSN: clickhouse://tracker:tracker@clickhouse:9000/tracking
+    ports:
+      - "${INGESTER_ADMIN_PORT:-9091}:9091"  # admin
+    depends_on:
+      rabbitmq: { condition: service_healthy }
+      migrate: { condition: service_completed_successfully }
+    restart: unless-stopped
+
+  # One-shot schema migration (golang-migrate). In production the same image
+  # runs as a CI/CD step or a Kubernetes Job before the ingester rolls out.
+  migrate:
+    image: migrate/migrate:v4.20.1
+    command:
+      - -path=/migrations
+      - -database=clickhouse://clickhouse:9000?username=tracker&password=tracker&database=tracking&x-multi-statement=true&x-migrations-table-engine=MergeTree
+      - up
+    volumes:
+      - ./deploy/clickhouse/migrations:/migrations:ro
+    depends_on:
+      clickhouse: { condition: service_healthy }
+    restart: "no"
+
+  rabbitmq:
+    image: rabbitmq:4.1-management-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: tracker
+      RABBITMQ_DEFAULT_PASS: tracker
+    ports:
+      - "5672:5672"
+      - "15672:15672" # management UI
+      - "15692:15692" # Prometheus metrics (/metrics, /metrics/detailed)
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+      - ./deploy/rabbitmq/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:25.8
+    environment:
+      CLICKHOUSE_DB: tracking
+      CLICKHOUSE_USER: tracker
+      CLICKHOUSE_PASSWORD: tracker
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
+    ports:
+      - "8123:8123"   # HTTP
+      - "9000:9000"   # native
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
+    ulimits:
+      nofile: { soft: 262144, hard: 262144 }
+    healthcheck:
+      test: ["CMD", "clickhouse-client", "--user", "tracker", "--password", "tracker", "-q", "SELECT 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+volumes:
+  tracker-spool:
+  rabbitmq-data:
+  clickhouse-data:

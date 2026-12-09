@@ -1,0 +1,230 @@
+# GitLab CI/CD for the click tracking service.
+#
+#   lint ─┬─ lint:go          golangci-lint
+#         ├─ lint:alerts      promtool check rules
+#         └─ vulncheck        govulncheck (deps + standard library)
+#   test ─┬─ test:unit        race detector, JUnit report, coverage
+#         ├─ test:integration real RabbitMQ + ClickHouse via testcontainers (Docker-in-Docker)
+#         └─ test:migrations  golang-migrate up → down → up against a ClickHouse service
+#   build ── build:image      tracker + ingester images → GitLab Container Registry
+#   deploy ┬ migrate:<env>    manual: apply ClickHouse migrations
+#          └ deploy:<env>     manual: roll out the images (stub)
+#
+# Runner requirements: Docker executor; test:integration and build:image need
+# privileged mode for Docker-in-Docker.
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never # no duplicate branch pipeline while an MR is open
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/
+
+stages: [lint, test, build, deploy]
+
+variables:
+  GO_IMAGE: golang:1.27
+  DIND_IMAGE: docker:27-dind
+  DOCKER_IMAGE: docker:27
+  MIGRATE_IMAGE: migrate/migrate:v4.20.1
+  CLICKHOUSE_IMAGE: clickhouse/clickhouse-server:25.8
+  GOPATH: $CI_PROJECT_DIR/.go
+  GOFLAGS: -mod=readonly
+  GOTOOLCHAIN: local # never download a different toolchain in CI
+
+default:
+  interruptible: true
+
+.go:
+  image: $GO_IMAGE
+  cache:
+    key:
+      files: [go.sum]
+    paths: [.go/pkg/mod/]
+    policy: pull-push
+
+.dind:
+  services:
+    - name: $DIND_IMAGE
+      alias: docker
+      command: ["--tls=false"]
+  variables:
+    DOCKER_HOST: tcp://docker:2375
+    DOCKER_TLS_CERTDIR: ""
+
+# ── lint ────────────────────────────────────────────────────────────────
+
+lint:go:
+  stage: lint
+  image: golangci/golangci-lint:v2.14.0
+  extends: [.go]
+  script:
+    - golangci-lint run --build-tags=integration ./...
+
+lint:alerts:
+  stage: lint
+  image:
+    name: prom/prometheus:v3.5.0
+    entrypoint: [""]
+  script:
+    - promtool check rules deploy/prometheus/alerts.yml
+
+vulncheck:
+  stage: lint
+  extends: [.go]
+  script:
+    - go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+
+# ── test ────────────────────────────────────────────────────────────────
+
+test:unit:
+  stage: test
+  extends: [.go]
+  needs: []
+  script:
+    - go run gotest.tools/gotestsum@v1.13.0 --junitfile report.xml --format testname --
+        -race -count=1 -coverprofile=coverage.out ./...
+    - go tool cover -func=coverage.out | tail -1
+  coverage: '/^total:\s+\(statements\)\s+(\d+\.\d+)%/'
+  artifacts:
+    when: always
+    reports:
+      junit: report.xml
+    paths: [coverage.out]
+    expire_in: 1 week
+
+test:integration:
+  stage: test
+  extends: [.go, .dind]
+  needs: []
+  variables:
+    # testcontainers reaches the containers it starts through the dind service.
+    TESTCONTAINERS_HOST_OVERRIDE: docker
+    TESTCONTAINERS_RYUK_DISABLED: "true" # the dind service is discarded with the job anyway
+  script:
+    - go run gotest.tools/gotestsum@v1.13.0 --junitfile integration.xml --format testname --
+        -tags=integration -count=1 ./internal/integration
+  artifacts:
+    when: always
+    reports:
+      junit: integration.xml
+
+test:migrations:
+  stage: test
+  needs: []
+  image:
+    name: $MIGRATE_IMAGE
+    entrypoint: [""]
+  services:
+    - name: $CLICKHOUSE_IMAGE
+      alias: clickhouse
+  variables:
+    CLICKHOUSE_DB: tracking
+    CLICKHOUSE_USER: ci
+    CLICKHOUSE_PASSWORD: ci
+    CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    DSN: clickhouse://clickhouse:9000?username=ci&password=ci&database=tracking&x-multi-statement=true&x-migrations-table-engine=MergeTree
+  script:
+    - for i in $(seq 1 60); do wget -qO- http://clickhouse:8123/ping && break; sleep 1; done
+    # Every migration must apply, roll back and re-apply cleanly.
+    - migrate -path deploy/clickhouse/migrations -database "$DSN" up
+    - migrate -path deploy/clickhouse/migrations -database "$DSN" down -all
+    - migrate -path deploy/clickhouse/migrations -database "$DSN" up
+    - migrate -path deploy/clickhouse/migrations -database "$DSN" version
+
+# ── build ───────────────────────────────────────────────────────────────
+
+build:image:
+  stage: build
+  image: $DOCKER_IMAGE
+  extends: [.dind]
+  parallel:
+    matrix:
+      - SERVICE: [tracker, ingester]
+  variables:
+    IMAGE: $CI_REGISTRY_IMAGE/$SERVICE
+  before_script:
+    - echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+  script:
+    - VERSION="${CI_COMMIT_TAG:-$CI_COMMIT_SHORT_SHA}"
+    - docker pull "$IMAGE:latest" || true
+    - docker build
+        --cache-from "$IMAGE:latest"
+        --build-arg SERVICE="$SERVICE"
+        --build-arg VERSION="$VERSION"
+        --label org.opencontainers.image.revision="$CI_COMMIT_SHA"
+        --label org.opencontainers.image.source="$CI_PROJECT_URL"
+        -t "$IMAGE:$CI_COMMIT_SHORT_SHA" .
+    - docker push "$IMAGE:$CI_COMMIT_SHORT_SHA"
+    - |
+      if [ -n "$CI_COMMIT_TAG" ]; then
+        docker tag "$IMAGE:$CI_COMMIT_SHORT_SHA" "$IMAGE:$CI_COMMIT_TAG"
+        docker push "$IMAGE:$CI_COMMIT_TAG"
+      fi
+    - |
+      if [ "$CI_COMMIT_BRANCH" = "$CI_DEFAULT_BRANCH" ]; then
+        docker tag "$IMAGE:$CI_COMMIT_SHORT_SHA" "$IMAGE:latest"
+        docker push "$IMAGE:latest"
+      fi
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH || $CI_COMMIT_TAG
+
+# ── deploy ──────────────────────────────────────────────────────────────
+# Credentials come from protected, masked CI/CD variables per environment:
+#   CLICKHOUSE_MIGRATE_DSN   golang-migrate DSN of the target ClickHouse
+#   DEPLOY_*                 whatever the rollout mechanism needs (kubeconfig, SSH key, …)
+
+.migrate:
+  stage: deploy
+  image:
+    name: $MIGRATE_IMAGE
+    entrypoint: [""]
+  script:
+    - migrate -path deploy/clickhouse/migrations -database "$CLICKHOUSE_MIGRATE_DSN" up
+    - migrate -path deploy/clickhouse/migrations -database "$CLICKHOUSE_MIGRATE_DSN" version
+  interruptible: false
+
+.deploy:
+  stage: deploy
+  image: alpine:3.22
+  interruptible: false
+  script:
+    # Stub: the rollout mechanism is infrastructure-specific. Order matters:
+    #   1. ingester first (it reads the new schema; old trackers keep publishing),
+    #   2. tracker with a rolling update: /readyz flips to 503 on SIGTERM,
+    #      HAProxy drains, buffered events are flushed before exit.
+    # e.g. kubectl -n tracking set image deploy/ingester ingester=$CI_REGISTRY_IMAGE/ingester:$CI_COMMIT_SHORT_SHA
+    #      kubectl -n tracking set image deploy/tracker  tracker=$CI_REGISTRY_IMAGE/tracker:$CI_COMMIT_SHORT_SHA
+    #      kubectl -n tracking rollout status deploy/tracker --timeout=5m
+    - echo "Deploy $CI_COMMIT_SHORT_SHA to $CI_ENVIRONMENT_NAME (stub, see comments)"
+
+migrate:staging:
+  extends: [.migrate]
+  environment: staging
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+
+deploy:staging:
+  extends: [.deploy]
+  environment: staging
+  needs: [build:image, migrate:staging]
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+
+migrate:production:
+  extends: [.migrate]
+  environment: production
+  rules:
+    - if: $CI_COMMIT_TAG
+      when: manual
+
+deploy:production:
+  extends: [.deploy]
+  environment: production
+  needs: [build:image, migrate:production]
+  rules:
+    - if: $CI_COMMIT_TAG
+      when: manual

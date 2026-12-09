@@ -1,0 +1,116 @@
+# Prometheus alerting rules for the click tracking service.
+# Validate: make check-alerts   (runs promtool from the official image)
+#
+# Scrape jobs assumed: job="tracker" (admin :9090), job="ingester" (admin :9091),
+# job="rabbitmq" (rabbitmq_prometheus plugin, :15692/metrics/detailed?family=queue_coarse_metrics).
+
+groups:
+  - name: tracker
+    rules:
+      - alert: TrackerDown
+        expr: up{job="tracker"} == 0
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "Tracker instance {{ $labels.instance }} is down"
+          description: "Clicks routed to this instance fail. HAProxy should have taken it out of rotation; check the remaining capacity."
+
+      - alert: TrackerEventsDropped
+        expr: increase(tracker_events_dropped_total[5m]) > 0
+        labels: { severity: critical }
+        annotations:
+          summary: "Click events are being lost on {{ $labels.instance }}"
+          description: "Both RabbitMQ and the disk spool are unavailable or the spool is full. Redirects still work, analytics data is lost."
+
+      - alert: TrackerSlowRedirects
+        expr: histogram_quantile(0.99, sum by (le, instance) (rate(tracker_request_duration_seconds_bucket[5m]))) > 0.05
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "p99 redirect latency above 50ms on {{ $labels.instance }}"
+          description: "The hot path is normally microseconds. Look for CPU starvation, GC pressure or spool disk I/O."
+
+      - alert: TrackerBrokerDisconnected
+        expr: tracker_broker_connected == 0
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: "Tracker {{ $labels.instance }} cannot reach RabbitMQ"
+          description: "Events are going to the disk spool and will be replayed when the broker is back. Watch tracker_spool_bytes."
+
+      - alert: TrackerSpoolNotDraining
+        expr: tracker_spool_bytes > 0 and tracker_broker_connected == 1
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "Disk spool on {{ $labels.instance }} is not draining"
+          description: "Connected to the broker but spooled events stay on disk. Check publish errors and corrupt spool lines."
+
+      - alert: TrackerBadSignatureSpike
+        expr: |
+          sum(rate(tracker_requests_total{outcome=~"bad_signature|unknown_key"}[5m]))
+            / sum(rate(tracker_requests_total[5m])) > 0.05
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "More than 5% of clicks fail signature verification"
+          description: "Either a key mismatch with the link transformer (rotation gone wrong) or someone probing for an open redirect."
+
+      - alert: TrackerLegacyLinksInUse
+        expr: sum(increase(tracker_requests_total{outcome="legacy_redirect"}[1h])) > 0
+        for: 1h
+        labels: { severity: info }
+        annotations:
+          summary: "Unsigned v0 links are still being clicked"
+          description: "Legacy mode is an open redirect. Keep it on only for the migration window."
+
+  - name: ingester
+    rules:
+      - alert: IngesterDown
+        expr: up{job="ingester"} == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "Ingester {{ $labels.instance }} is down"
+          description: "Events accumulate in RabbitMQ. Nothing is lost while the queue has room."
+
+      - alert: IngesterNotConsuming
+        expr: ingester_consuming == 0
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "Ingester {{ $labels.instance }} is not attached to the queue"
+          description: "Check RabbitMQ connectivity. Events accumulate in the queue."
+
+      - alert: ClickHouseInsertsFailing
+        expr: increase(ingester_insert_errors_total[5m]) > 0 and increase(ingester_rows_inserted_total[5m]) == 0
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "Ingester {{ $labels.instance }} cannot write to ClickHouse"
+          description: "Batches are retried and stay unacked in RabbitMQ. Dashboards show stale data."
+
+      - alert: IngesterPoisonMessages
+        expr: increase(ingester_poison_messages_total[15m]) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "Undecodable messages were sent to the DLQ"
+          description: "Inspect clicks.dlq in the RabbitMQ UI. Likely a producer bug or a schema version mismatch."
+
+  - name: rabbitmq
+    rules:
+      - alert: ClickQueueBacklog
+        expr: rabbitmq_detailed_queue_messages_ready{queue="clicks"} > 100000
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "More than 100k click events waiting in RabbitMQ"
+          description: "Ingesters are down, slow, or blocked by ClickHouse. Add ingesters or check ClickHouse."
+
+      - alert: ClickDLQNotEmpty
+        expr: rabbitmq_detailed_queue_messages{queue="clicks.dlq"} > 0
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Dead-letter queue clicks.dlq is not empty"
+          description: "Messages exceeded the delivery limit or were rejected as poison. Inspect, fix and shovel them back into clicks."
